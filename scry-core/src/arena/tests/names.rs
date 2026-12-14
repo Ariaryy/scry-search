@@ -131,6 +131,13 @@ fn prefix_range_matches_a_brute_force_scan() {
     for n in &names {
         b.push(n, 0, false);
     }
+    // Exact matches span several bucket heads, followed by longer matches.
+    for _ in 0..100 {
+        b.push("IMG", 0, false);
+    }
+    for suffix in ["a", "bb"] {
+        b.push(&format!("img{}{}", "x".repeat(150), suffix), 0, false);
+    }
     let arena = b.build().0;
 
     let dir = tempfile::tempdir().unwrap();
@@ -152,6 +159,18 @@ fn prefix_range_matches_a_brute_force_scan() {
         "",
     ] {
         let range = archived.prefix_range(prefix);
+        let mut lengths = Vec::new();
+        archived.for_each_name_len_in(range.clone(), |index, len| {
+            lengths.push((index, len));
+            std::ops::ControlFlow::Continue(())
+        });
+        assert_eq!(
+            lengths,
+            range
+                .clone()
+                .map(|i| (i, archived.name(i).len()))
+                .collect::<Vec<_>>()
+        );
         let mut range_names: Vec<String> = range.map(|i| archived.name(i)).collect();
         range_names.sort();
 

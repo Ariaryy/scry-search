@@ -129,9 +129,14 @@ impl Drop for BackgroundModeGuard {
     }
 }
 
+pub(super) fn release_index_scratch() {
+    // SAFETY: mimalloc is the global allocator. Collection only reclaims freed memory.
+    unsafe { ffi::mi_collect(true) };
+}
+
 pub(super) fn trim_working_set() {
+    release_index_scratch();
     unsafe {
-        ffi::mi_collect(true);
         ffi::SetProcessWorkingSetSizeEx(ffi::GetCurrentProcess(), usize::MAX, usize::MAX, 0);
     }
 }

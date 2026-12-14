@@ -57,6 +57,80 @@ fn matches_path_terms_is_case_insensitive_regardless_of_which_side_carries_the_c
 }
 
 #[test]
+fn prefix_bound_keeps_shorter_infixes_and_earlier_ties() {
+    let mut builder = Arena::builder();
+    let root = builder.push("V:", 0, true);
+    for i in 0..33_000 {
+        let file = builder.push(&format!("photo_{i:05}"), 0, false);
+        builder.set_parent(file, root);
+    }
+    for name in ["aphoto_0000", "xphoto", "xphoto", "zphoto", "photo", "ph"] {
+        let file = builder.push(name, 0, false);
+        builder.set_parent(file, root);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prefix-bound.rkyv");
+    crate::store::save(&builder.build().0, &path).unwrap();
+    let mut view = IndexView::new(Arc::new(ArenaStore::open(&path).unwrap()));
+    let arena = view.base.archived();
+    let mut delta = Delta::new(arena.len());
+    delta.tombstones.set(arena.prefix_range("photo").start);
+    delta.tombstones.set(arena.prefix_range("xphoto").start);
+    view.delta = Arc::new(delta);
+    for term in ["P", "ph", "Photo"] {
+        let terms = vec![term.to_owned()];
+        let options = SearchOptions::new(12);
+        let expected = search_path_terms_with_scratch(
+            arena,
+            &view.delta,
+            &terms,
+            &QueryFilter::default(),
+            options,
+            &mut PathSearchScratch::default(),
+            false,
+            None,
+            1,
+        );
+        for threads in [1, 4] {
+            assert_eq!(
+                view.search_hits_cancellable(
+                    &Query::PathTerms(terms.clone()),
+                    options,
+                    None,
+                    threads,
+                ),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_page_still_considers_delta_and_falls_back_for_inherited_hits() {
+    let (_dir, mut view) = nested_view();
+    let arena = view.base.archived();
+    let mut delta = Delta::new(arena.len());
+    delta.added.push(DeltaRecord {
+        name: "pro".into(),
+        parent: ParentRef::Base(arena.prefix_range("C:").start),
+        mtime_secs: 0,
+        is_dir: false,
+        size_bytes: 0,
+        size_exact: true,
+        live: true,
+    });
+    view.delta = Arc::new(delta);
+    let query = Query::PathTerms(vec!["PRO".into()]);
+    let full = view.search(&query, 10);
+    assert!(full[0].path.ends_with("\\pro"));
+    assert!(full[1].path.ends_with("\\Projects"));
+    assert!(full
+        .iter()
+        .any(|entry| entry.path.ends_with("quarterly.pdf")));
+    assert_eq!(view.search(&query, 1), full[..1]);
+}
+
+#[test]
 fn path_terms_finds_ancestor_only_matches() {
     let (_dir, view) = nested_view();
     let results = view.search(
@@ -392,7 +466,8 @@ fn large_path_queries_release_scratch_and_small_queries_remain_reusable() {
         let bytes = scratch.borrow().allocated_bytes();
         assert!(bytes > 0 && bytes <= PATH_SCRATCH_RETAINED_BYTES);
     });
-    let broad = Query::PathTerms(vec!["match".to_owned()]);
+    // Exercise the full interval path even when direct hits fill the page.
+    let broad = Query::PathTerms(vec!["match".to_owned(), "mat".to_owned()]);
     let first = view.search(&broad, 200);
     assert_eq!(first.len(), 200);
     PATH_SEARCH_SCRATCH.with(|scratch| assert_eq!(scratch.borrow().allocated_bytes(), 0));

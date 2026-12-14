@@ -292,138 +292,70 @@ impl super::ArchivedArena {
         }
     }
 
+    /// Prefix ranking needs only byte lengths. Each front-coded entry gives
+    /// its length independently, so skip suffix bytes without copying them.
+    pub(crate) fn for_each_name_len_in(
+        &self,
+        range: std::ops::Range<u32>,
+        mut visit: impl FnMut(u32, usize) -> std::ops::ControlFlow<()>,
+    ) {
+        let end = range.end as usize;
+        for bucket in range.start as usize / BUCKET_SIZE..end.div_ceil(BUCKET_SIZE) {
+            let blob = &self.names.as_slice()
+                [self.bucket_offsets[bucket] as usize..self.bucket_offsets[bucket + 1] as usize];
+            let start = bucket * BUCKET_SIZE;
+            let mut pos = 0;
+            for index in start..end.min(start + BUCKET_SIZE) {
+                let shared = if index == start {
+                    0
+                } else {
+                    read_varint(blob, &mut pos) as usize
+                };
+                let suffix = read_varint(blob, &mut pos) as usize;
+                pos += suffix;
+                if index >= range.start as usize && visit(index as u32, shared + suffix).is_break()
+                {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Range of record indices (contiguous, in name order) whose names begin
     /// with `prefix` (ASCII-case-insensitive).
     pub fn prefix_range(&self, prefix: &str) -> std::ops::Range<u32> {
-        let prefix_lower: Vec<u8> = prefix.bytes().map(|b| b.to_ascii_lowercase()).collect();
-        let n = self.parents.len() as u32;
-
-        if prefix_lower.is_empty() {
-            return 0..n;
+        if prefix.is_empty() {
+            return 0..self.parents.len() as u32;
         }
-
-        let num_buckets = self.bucket_offsets.len().saturating_sub(1);
-
-        // Binary search over bucket heads to find the first bucket that might
-        // contain a match.
-        let find_bucket_lo = |target: &[u8]| -> usize {
-            // Find the last bucket whose first name < target.
-            let mut lo = 0usize;
-            let mut hi = num_buckets;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let head = self.bucket_head(mid);
-                if ascii::cmp_ci(&head, target) == std::cmp::Ordering::Less {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            lo.saturating_sub(1)
-        };
-
-        let start_bucket = find_bucket_lo(&prefix_lower);
-
-        // Scan forward from start_bucket to find precise lo and hi record indices.
-        let mut lo_idx: Option<u32> = None;
-        let mut hi_idx: Option<u32> = None;
-        let mut past_matches = false;
-
-        let mut name_buf = Vec::new();
-        'scan: for b in start_bucket..num_buckets {
-            let bstart = (b * BUCKET_SIZE) as u32;
-            let bend = bstart + (BUCKET_SIZE as u32).min(n - bstart);
-
-            // Decode this bucket's first name to check if we've gone past all matches.
-            let head = self.bucket_head(b);
-            // If the head is already greater than prefix with trailing 0xff, we're done.
-            if !past_matches {
-                // Check if this bucket can possibly contain matches.
-                let head_lower: Vec<u8> = head.iter().map(|&b| b.to_ascii_lowercase()).collect();
-                if head_lower.len() >= prefix_lower.len()
-                    && ascii::cmp_ci(&head_lower[..prefix_lower.len()], &prefix_lower)
-                        == std::cmp::Ordering::Greater
-                    && lo_idx.is_some()
-                {
-                    break 'scan;
-                }
-            }
-
-            // Decode all names in this bucket and check each.
-            let start_offset = self.bucket_offsets[b] as usize;
-            let end_offset = self.bucket_offsets[b + 1] as usize;
-            let bucket_blob = &self.names.as_slice()[start_offset..end_offset];
-
-            if bucket_blob.is_empty() {
-                continue;
-            }
-
-            let mut p = 0usize;
-            let first_len = read_varint(bucket_blob, &mut p) as usize;
-            name_buf.clear();
-            name_buf.extend_from_slice(&bucket_blob[p..p + first_len]);
-            p += first_len;
-
-            // Check first name
-            {
-                let matches = ascii::starts_with_ci(&name_buf, &prefix_lower);
-                let before =
-                    ascii::cmp_ci(&name_buf, &prefix_lower) == std::cmp::Ordering::Less && !matches;
-                if matches {
-                    if lo_idx.is_none() {
-                        lo_idx = Some(bstart);
-                    }
-                    hi_idx = Some(bstart + 1);
-                } else if past_matches && !before {
-                    break 'scan;
-                }
-                if !matches && !before && lo_idx.is_some() {
-                    past_matches = true;
-                }
-            }
-
-            for rel in 1..(bend - bstart) {
-                let shared = read_varint(bucket_blob, &mut p) as usize;
-                let suffix_len = read_varint(bucket_blob, &mut p) as usize;
-                let suffix_start = p;
-                p += suffix_len;
-                name_buf.truncate(shared);
-                name_buf.extend_from_slice(&bucket_blob[suffix_start..suffix_start + suffix_len]);
-
-                let global_idx = bstart + rel;
-                let matches = ascii::starts_with_ci(&name_buf, &prefix_lower);
-                let before =
-                    ascii::cmp_ci(&name_buf, &prefix_lower) == std::cmp::Ordering::Less && !matches;
-
-                if matches {
-                    if lo_idx.is_none() {
-                        lo_idx = Some(global_idx);
-                    }
-                    hi_idx = Some(global_idx + 1);
-                    past_matches = false;
-                } else if !before && lo_idx.is_some() {
-                    break 'scan;
-                }
-            }
-        }
-
-        match (lo_idx, hi_idx) {
-            (Some(lo), Some(hi)) => lo..hi,
-            _ => 0..0,
+        let prefix = prefix.as_bytes();
+        let start = self.lower_bound_name(prefix);
+        // Comparing only the leading bytes puts every matching name on the
+        // same side of the upper boundary, including exact duplicates.
+        let end = self.name_partition_point(|name| {
+            !ascii::cmp_ci(&name[..name.len().min(prefix.len())], prefix).is_gt()
+        });
+        if start == end {
+            0..0
+        } else {
+            start..end
         }
     }
 
     /// Smallest record index `i` such that `name(i) >= target` (ASCII
     /// case-insensitive), or `self.len()` if every name is smaller. Records
     /// are name-sorted, so this is a lower-bound binary search over bucket
-    /// heads (mirroring `prefix_range`'s `find_bucket_lo`), followed by a
-    /// linear decode within the boundary bucket — a bucket's own head can be
+    /// heads, followed by a linear decode within the boundary bucket.
+    /// A bucket's own head can be
     /// `< target` while a later entry in the same bucket is `>= target`, so
     /// only the head comparison can be binary-searched, not the exact
     /// boundary. Used by `IndexView::compact` to place a small in-memory
     /// delta addition against the (potentially huge) on-disk base sort order
     /// without decoding every base name.
     pub fn lower_bound_name(&self, target: &[u8]) -> u32 {
+        self.name_partition_point(|name| ascii::cmp_ci(name, target).is_lt())
+    }
+
+    fn name_partition_point(&self, before: impl Fn(&[u8]) -> bool) -> u32 {
         let n = self.parents.len() as u32;
         let num_buckets = self.bucket_offsets.len().saturating_sub(1);
         if num_buckets == 0 {
@@ -435,7 +367,7 @@ impl super::ArchivedArena {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let head = self.bucket_head(mid);
-            if ascii::cmp_ci(&head, target) == std::cmp::Ordering::Less {
+            if before(head) {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -459,7 +391,7 @@ impl super::ArchivedArena {
             name_buf.clear();
             name_buf.extend_from_slice(&bucket_blob[p..p + first_len]);
             p += first_len;
-            if ascii::cmp_ci(&name_buf, target) != std::cmp::Ordering::Less {
+            if !before(&name_buf) {
                 return bstart;
             }
 
@@ -470,7 +402,7 @@ impl super::ArchivedArena {
                 p += suffix_len;
                 name_buf.truncate(shared);
                 name_buf.extend_from_slice(&bucket_blob[suffix_start..suffix_start + suffix_len]);
-                if ascii::cmp_ci(&name_buf, target) != std::cmp::Ordering::Less {
+                if !before(&name_buf) {
                     return bstart + rel;
                 }
             }
@@ -479,15 +411,15 @@ impl super::ArchivedArena {
     }
 
     /// Decode just the first name in bucket `b` (cheap — no back-reference needed).
-    fn bucket_head(&self, b: usize) -> Vec<u8> {
+    fn bucket_head(&self, b: usize) -> &[u8] {
         let start_offset = self.bucket_offsets[b] as usize;
         let end_offset = self.bucket_offsets[b + 1] as usize;
         let bucket_blob = &self.names.as_slice()[start_offset..end_offset];
         if bucket_blob.is_empty() {
-            return Vec::new();
+            return &[];
         }
         let mut p = 0usize;
         let len = read_varint(bucket_blob, &mut p) as usize;
-        bucket_blob[p..p + len].to_vec()
+        &bucket_blob[p..p + len]
     }
 }

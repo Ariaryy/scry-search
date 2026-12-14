@@ -204,6 +204,30 @@ fn selectivity(c: &mut Criterion) {
     });
 }
 
+fn typing(c: &mut Criterion) {
+    let (view, _dir) = corpus();
+    let mut group = c.benchmark_group("typing");
+    for word in ["photo", "budget", "report"] {
+        let queries: Vec<_> = (1..=word.len())
+            .map(|end| Query::PathTerms(vec![word[..end].to_owned()]))
+            .collect();
+        group.bench_function(word, |b| {
+            b.iter(|| {
+                for query in &queries {
+                    black_box(view.search(black_box(query), 12));
+                }
+            })
+        });
+    }
+    for term in ["p", "ph", "photo", "zz"] {
+        let query = Query::PathTerms(vec![term.to_owned()]);
+        group.bench_function(format!("single_{term}"), |b| {
+            b.iter(|| black_box(view.search(black_box(&query), 12)))
+        });
+    }
+    group.finish();
+}
+
 fn path_terms(c: &mut Criterion) {
     let (view, _dir) = corpus();
     let mut group = c.benchmark_group("path_terms");
@@ -449,6 +473,7 @@ fn materialize(c: &mut Criterion) {
 criterion_group!(
     benches,
     selectivity,
+    typing,
     path_terms,
     sparse_path_terms,
     dense_path_threads,
