@@ -4,6 +4,11 @@ use super::*;
 #[test]
 #[ignore = "release-mode interactive path search benchmark"]
 fn benchmark_typing_paths() {
+    let (_dir, indexes) = typing_indexes(40_000);
+    measure_typing(&indexes);
+}
+
+fn typing_indexes(directories: usize) -> (tempfile::TempDir, VolumeIndexes) {
     let dir = tempfile::tempdir().unwrap();
     let mut builder = Arena::builder();
     let root = builder.push("V:", 0, true);
@@ -12,7 +17,7 @@ fn benchmark_typing_paths() {
         "letter", "memo", "sketch",
     ];
     let exts = ["pdf", "txt", "jpg", "docx", "png"];
-    for i in 0..40_000 {
+    for i in 0..directories {
         let parent = builder.push(&format!("{}_dir_{i}", stems[i % stems.len()]), 0, true);
         builder.set_parent(parent, root);
         for j in 0..10 {
@@ -25,7 +30,34 @@ fn benchmark_typing_paths() {
     let path = dir.path().join("typing.rkyv");
     save(&builder.build().0, &path).unwrap();
     let view = Arc::new(IndexView::new(Arc::new(ArenaStore::open(&path).unwrap())));
-    let indexes = single_volume(view);
+    (dir, single_volume(view))
+}
+
+/// Run in fresh processes with SCRY_BENCH_COLLECT unset and then set to 1.
+/// Keep the builder thread alive but
+/// idle during search, as it would be while waiting for a pipe connection.
+#[test]
+#[ignore = "release-mode startup retention and query latency probe"]
+fn benchmark_startup_retention() {
+    let (_dir, indexes) = typing_indexes(90_000);
+    println!("mapped {:?}", process_memory());
+    if std::env::var("SCRY_BENCH_COLLECT").as_deref() == Ok("1") {
+        let start = std::time::Instant::now();
+        platform::release_index_scratch();
+        println!("collection {:?}", start.elapsed());
+    }
+    println!("ready {:?}", process_memory());
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        println!("idle {:?}", process_memory());
+        measure_typing(&indexes);
+        println!("searched {:?}", process_memory());
+    })
+    .join()
+    .unwrap();
+}
+
+fn measure_typing(indexes: &VolumeIndexes) {
     let generation = std::sync::atomic::AtomicU64::new(0);
     for word in ["photo", "budget", "report"] {
         let queries: Vec<_> = (1..=word.len())
@@ -37,7 +69,7 @@ fn benchmark_typing_paths() {
             let started = std::time::Instant::now();
             for query in &queries {
                 let results = search_indexes_with_cache(
-                    &indexes,
+                    indexes,
                     QueryKind::PathTerms,
                     query,
                     SearchOptions::new(12),
@@ -46,7 +78,9 @@ fn benchmark_typing_paths() {
                 );
                 assert_eq!(results.len(), 12);
             }
-            if iteration >= 2 {
+            if iteration == 0 {
+                println!("{word} first {:?}", started.elapsed());
+            } else if iteration >= 2 {
                 samples.push(started.elapsed());
             }
         }

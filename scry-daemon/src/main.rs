@@ -31,7 +31,7 @@ use updates::{persist_idle_view, reindex_on_changes, spawn_volume_watcher};
 
 /// The Windows default heap does not return large freed spans to the OS
 /// promptly, which is why a reindex spike leaves RSS elevated long after the
-/// allocation is gone. mimalloc purges on a timer instead.
+/// allocation is gone. mimalloc lets us explicitly release freed spans.
 #[cfg(windows)]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -227,6 +227,9 @@ fn main() -> anyhow::Result<()> {
     if indexed.is_empty() {
         return Err(anyhow::anyhow!("could not index any requested volume"));
     }
+    // The builder is about to block on pipe connections. Release its freed
+    // buffers now while keeping mapped index pages resident for searches.
+    platform::release_index_scratch();
     let indexes: VolumeIndexes = Arc::new(indexed);
     let _ = SHUTDOWN_STATE.set((indexes.clone(), auxiliary_marking_enabled));
     shutdown::listen()?;
