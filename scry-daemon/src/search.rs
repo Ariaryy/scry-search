@@ -73,6 +73,9 @@ pub(super) struct RefinementCache {
 pub(super) struct VolumeCandidates {
     pub(super) generation: u64,
     pub(super) hits: Vec<Hit>,
+    // A page is never a complete candidate set. It may only be returned
+    // unchanged after proving that all requested winners still qualify.
+    pub(super) page_only: bool,
 }
 
 /// The term list a query would need to have matched to be filterable from a
@@ -189,13 +192,7 @@ pub(super) fn search_indexes_with_cache_with_spans(
         cache.per_volume.resize_with(indexes.len(), || None);
     }
 
-    // Overscanning to `REFINEMENT_CACHE_CAP` only pays for itself if a later
-    // keystroke actually filters the result, and every hit it collects beyond
-    // `limit` costs a `full_path` reconstruction (~3 µs) plus a `String`. A
-    // one-shot `scry <query>` opens a connection, asks once and exits, so it
-    // would pay that for nothing. Widen only once this connection has already
-    // served a refinable query — that is what an as-you-type session looks
-    // like, and it is the only case where the cache can be read back.
+    // Widen only after the first request, when refinement might pay off.
     let seen_refinable_query = cache.kind.is_some();
     let scan_limit = if seen_refinable_query {
         REFINEMENT_CACHE_CAP
@@ -211,12 +208,39 @@ pub(super) fn search_indexes_with_cache_with_spans(
             return Vec::new();
         }
         let view = index.store.load_full();
+        let single_path =
+            kind == QueryKind::PathTerms && terms_lower.len() == 1 && order == Order::Relevance;
+        // A broad name prefix alone can exhaust the refinement cap.
+        // Tombstones can overestimate breadth, which only forgoes overscan.
+        let scan_limit = if single_path
+            && scan_limit > limit
+            && view.base.archived().prefix_range(&new_terms[0]).len() >= REFINEMENT_CACHE_CAP
+        {
+            limit
+        } else {
+            scan_limit
+        };
         let reused = refine
             .then(|| cache.per_volume[i].as_ref())
             .flatten()
             .filter(|cached| cached.generation == view.generation);
         let mut name = Vec::new();
-        let hits = if let Some(cached) = reused {
+        // Extending one term can only remove direct matches. If every
+        // requested winner still matches its own name, its rank is unchanged
+        // and no unseen record can overtake it. Otherwise rescan the volume.
+        let page = reused.filter(|cached| {
+            cached.page_only
+                && single_path
+                && cached.hits.len() >= limit
+                && cached.hits[..limit].iter().all(|hit| {
+                    view.name_into(hit.record, &mut name);
+                    scry_core::ascii::contains_ci(&name, &terms_lower[0])
+                })
+        });
+        let hits = if let Some(cached) = page {
+            cache.last_reused += 1;
+            cached.hits[..limit].to_vec()
+        } else if let Some(cached) = reused.filter(|cached| !cached.page_only) {
             cache.last_reused += 1;
             cached
                 .hits
@@ -257,17 +281,25 @@ pub(super) fn search_indexes_with_cache_with_spans(
             return Vec::new();
         }
         merged.extend(hits.iter().copied().map(|hit| (i, hit)));
-        // Only a set scanned at the full cap is known to be a superset of what
-        // a refined query could match. A set truncated at `limit` is not, and
-        // caching it would let a later keystroke miss real hits.
-        next_per_volume.push(
-            (scan_limit == REFINEMENT_CACHE_CAP && hits.len() < REFINEMENT_CACHE_CAP).then(|| {
-                VolumeCandidates {
-                    generation: view.generation,
-                    hits,
-                }
-            }),
-        );
+        let complete = reused.is_some_and(|cached| !cached.page_only)
+            || (page.is_none()
+                && scan_limit == REFINEMENT_CACHE_CAP
+                && hits.len() < REFINEMENT_CACHE_CAP);
+        let keep_page = single_path && limit <= 256 && hits.len() >= limit;
+        next_per_volume.push(if complete || keep_page {
+            let mut hits = hits;
+            if !complete {
+                hits.truncate(limit);
+                hits.shrink_to_fit();
+            }
+            Some(VolumeCandidates {
+                generation: view.generation,
+                hits,
+                page_only: !complete,
+            })
+        } else {
+            None
+        });
         views.push(view);
     }
     cache.kind = Some(kind);

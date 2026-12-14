@@ -1,5 +1,60 @@
 use super::*;
 
+/// One fresh connection per word. Include refinement, merge and path construction.
+#[test]
+#[ignore = "release-mode interactive path search benchmark"]
+fn benchmark_typing_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = Arena::builder();
+    let root = builder.push("V:", 0, true);
+    let stems = [
+        "photo", "budget", "report", "summary", "ticket", "notes", "draft", "invoice", "recipe",
+        "letter", "memo", "sketch",
+    ];
+    let exts = ["pdf", "txt", "jpg", "docx", "png"];
+    for i in 0..40_000 {
+        let parent = builder.push(&format!("{}_dir_{i}", stems[i % stems.len()]), 0, true);
+        builder.set_parent(parent, root);
+        for j in 0..10 {
+            let id = i * 10 + j;
+            let name = format!("{}_{id}.{}", stems[id % stems.len()], exts[id % exts.len()]);
+            let file = builder.push(&name, 0, false);
+            builder.set_parent(file, parent);
+        }
+    }
+    let path = dir.path().join("typing.rkyv");
+    save(&builder.build().0, &path).unwrap();
+    let view = Arc::new(IndexView::new(Arc::new(ArenaStore::open(&path).unwrap())));
+    let indexes = single_volume(view);
+    let generation = std::sync::atomic::AtomicU64::new(0);
+    for word in ["photo", "budget", "report"] {
+        let queries: Vec<_> = (1..=word.len())
+            .map(|end| Query::PathTerms(vec![word[..end].to_owned()]))
+            .collect();
+        let mut samples = Vec::new();
+        for iteration in 0..22 {
+            let mut cache = RefinementCache::default();
+            let started = std::time::Instant::now();
+            for query in &queries {
+                let results = search_indexes_with_cache(
+                    &indexes,
+                    QueryKind::PathTerms,
+                    query,
+                    SearchOptions::new(12),
+                    scry_core::Cancellation::new(&generation, 0),
+                    &mut cache,
+                );
+                assert_eq!(results.len(), 12);
+            }
+            if iteration >= 2 {
+                samples.push(started.elapsed());
+            }
+        }
+        samples.sort_unstable();
+        println!("{word} median {:?}", (samples[9] + samples[10]) / 2);
+    }
+}
+
 #[test]
 #[ignore = "release-mode mimalloc query memory/latency probe; requires SCRY_BENCH_SNAPSHOT"]
 fn benchmark_query_scratch_memory() {

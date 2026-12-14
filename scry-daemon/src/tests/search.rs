@@ -214,6 +214,34 @@ fn first_query_on_a_connection_does_not_overscan_for_the_cache() {
     );
 }
 
+#[test]
+fn broad_path_page_does_not_hide_later_refinements() {
+    let dir = tempfile::tempdir().unwrap();
+    let indexes = single_volume(build_store_with_n_records(30_000, &dir));
+    let generation = std::sync::atomic::AtomicU64::new(0);
+    let mut cache = RefinementCache::default();
+    for term in ["f", "fi", "file29876"] {
+        let mut spans = QuerySpans::default();
+        let results = search_indexes_with_cache_with_spans(
+            &indexes,
+            QueryKind::PathTerms,
+            &Query::PathTerms(vec![term.into()]),
+            SearchOptions::new(12),
+            scry_core::Cancellation::new(&generation, 0),
+            &mut cache,
+            &mut spans,
+        );
+        if term == "file29876" {
+            assert_eq!(results.len(), 1);
+            assert!(results[0].path.ends_with("file29876.txt"));
+        } else {
+            assert_eq!(results.len(), 12);
+            assert!(spans.candidates <= 12);
+            assert!(cache.per_volume[0].as_ref().unwrap().page_only);
+        }
+    }
+}
+
 /// Before caching `Hit`s instead of `ResultEntry`s, a refined query paid a
 /// `full_path` reconstruction for every one of the up to
 /// `REFINEMENT_CACHE_CAP` overscanned candidates instead of just the
