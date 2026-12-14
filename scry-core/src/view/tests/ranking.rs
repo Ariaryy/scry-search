@@ -360,14 +360,14 @@ fn collect_then_rank(view: &IndexView, query: &Query, order: Order, limit: usize
     drain_heap(arena, delta, &mut heap)
 }
 
-/// The streamed per-thread-heap path (`search_ranked_streaming`) must
-/// return exactly what collecting every match first and ranking
-/// afterward would, for every ordering and both query shapes it handles.
+/// Streaming selection must agree with collecting and ranking every match.
 #[test]
 fn streaming_topk_matches_collect_then_rank() {
     let (_dir, view) = streaming_corpus();
     let queries = [
         Query::Prefix("needle".into()),
+        Query::Prefix("NEEDLE_0004.DAT".into()),
+        Query::Prefix(String::new()),
         Query::Substring("needle".into()),
         Query::Substring("0042".into()),
         Query::Regex(r"^needle_00.*\.dat$".into()),

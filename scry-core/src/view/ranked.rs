@@ -208,35 +208,41 @@ pub(super) fn search_ranked_cancellable_with_spans(
             }
             heap
         }
-        _ => {
+        Query::Prefix(prefix) => {
             let select_started = spans.as_ref().map(|_| std::time::Instant::now());
-            let base_hits = crate::query::search_base_parallel_with_spans(
-                arena,
-                query,
-                threads,
-                cancel,
-                spans.as_deref_mut(),
-            );
+            let range = arena.prefix_range(prefix);
             if let Some(spans) = spans.as_deref_mut() {
-                spans.candidates = spans.candidates.saturating_add(base_hits.len() as u64);
+                spans.candidates = spans.candidates.saturating_add(range.len() as u64);
             }
             let mut heap = BinaryHeap::with_capacity(limit.min(4096));
-            let mut name = Vec::new();
-            for index in base_hits {
-                if delta.tombstones.get(index) {
-                    continue;
+            let mut checked = 0;
+            let mut visit = |index, len: usize| {
+                if crate::query::is_cancelled_periodically(cancel, &mut checked) {
+                    return std::ops::ControlFlow::Break(());
                 }
-                let (quality, name_len) = if needs_name {
-                    arena.name_into(index, &mut name);
-                    (match_quality(query, &name), name.len() as u32)
-                } else {
-                    (0, 0)
-                };
-                rank::retain_hit(
-                    &mut heap,
-                    sort_key(order, arena, delta, index, quality, name_len),
-                    limit,
-                );
+                if !delta.tombstones.get(index) {
+                    // The range already proves a prefix match. Only equal
+                    // byte lengths can be exact under ASCII folding.
+                    let quality = u8::from(len != prefix.len());
+                    rank::retain_hit(
+                        &mut heap,
+                        sort_key(order, arena, delta, index, quality, len as u32),
+                        limit,
+                    );
+                }
+                std::ops::ControlFlow::Continue(())
+            };
+            if needs_name {
+                arena.for_each_name_len_in(range, visit);
+            } else {
+                for index in range {
+                    if visit(index, 0).is_break() {
+                        break;
+                    }
+                }
+            }
+            if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                return Vec::new();
             }
             if let (Some(spans), Some(started)) = (spans.as_deref_mut(), select_started) {
                 spans.select_ns = spans
@@ -245,6 +251,7 @@ pub(super) fn search_ranked_cancellable_with_spans(
             }
             heap
         }
+        Query::PathTerms(_) | Query::FilteredPathTerms { .. } => unreachable!(),
     };
     let finalize_started = spans.as_ref().map(|_| std::time::Instant::now());
 
