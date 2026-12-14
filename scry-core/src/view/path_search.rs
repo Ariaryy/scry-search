@@ -419,6 +419,21 @@ fn build_short_single_term_set(
     );
     #[cfg(test)]
     let coalesce_started = std::time::Instant::now();
+    // With no live base matches there is nothing to inherit. The caller
+    // still checks delta additions, which can match independently.
+    let mut any_match = false;
+    for chunk in own_matches.chunks(4096) {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return false;
+        }
+        if chunk.iter().any(|&byte| byte != 0) {
+            any_match = true;
+            break;
+        }
+    }
+    if !any_match {
+        return true;
+    }
     let mut inherited_end = 0u32;
     let mut checked = 0u32;
     for position in 0..arena.len() as u32 {
@@ -445,7 +460,6 @@ fn build_short_single_term_set(
 #[allow(clippy::too_many_arguments)]
 fn build_term_interval_set(
     arena: &crate::ArchivedArena,
-    delta: &Delta,
     term_lower: &[u8],
     use_filter: bool,
     set: &mut crate::intervals::IntervalSet,
@@ -454,6 +468,7 @@ fn build_term_interval_set(
     trigram_hashes: &mut Vec<usize>,
     cancel: Option<Cancellation>,
     checked: &mut u32,
+    mut needs_interval: impl FnMut(u32, &[u8], bool) -> bool,
 ) -> bool {
     #[cfg(test)]
     TERM_INTERVAL_BUILDS.with(|count| count.set(count.get() + 1));
@@ -466,17 +481,13 @@ fn build_term_interval_set(
             candidate_bitmap,
             trigram_hashes,
         );
-    let mut matched = false;
     let mut cancelled = false;
     let mut visit = |record, name: &[u8], repeated: bool| {
         if is_cancelled_periodically(cancel, checked) {
             cancelled = true;
             return std::ops::ControlFlow::Break(());
         }
-        if !repeated {
-            matched = ascii::contains_ci(name, term_lower);
-        }
-        if !delta.tombstones.get(record) && matched {
+        if needs_interval(record, name, repeated) {
             if arena.is_dir(record) {
                 let span = arena.subtree(record);
                 set.push_span(span.start, span.end);
@@ -703,6 +714,97 @@ fn retain_dense_path_hits_parallel(
     Some(merged)
 }
 
+/// A full page of prefix hits sets an upper bound on the winning rank.
+/// Outside that range only shorter names (or earlier ties) need decoding.
+#[allow(clippy::too_many_arguments)]
+fn retain_competing_names(
+    arena: &crate::ArchivedArena,
+    delta: &Delta,
+    term: &[u8],
+    prefix: std::ops::Range<u32>,
+    heap: &mut BinaryHeap<u64>,
+    limit: usize,
+    cancel: Option<Cancellation>,
+    threads: usize,
+    blocks: &mut Vec<u32>,
+    bitmap: &mut Vec<u8>,
+    hashes: &mut Vec<usize>,
+) -> bool {
+    let filtered = arena.candidate_blocks_into(term, blocks, bitmap, hashes);
+    let bound = *heap.peek().unwrap();
+    let scan = |start: u32, end: u32| {
+        let mut winners = BinaryHeap::new();
+        let mut name = Vec::new();
+        let mut checked = 0;
+        let mut scan_range = |range: std::ops::Range<u32>| {
+            let mut decoded_until = 0;
+            arena.for_each_name_len_in(range.clone(), |record, len| {
+                if is_cancelled_periodically(cancel, &mut checked) {
+                    return std::ops::ControlFlow::Break(());
+                }
+                if record >= decoded_until && rank::relevance_key(0, len as u32, record) < bound {
+                    // Decode a qualifying bucket only once, even if several
+                    // records in it could still beat the prefix winners.
+                    let size = crate::record::BUCKET_SIZE as u32;
+                    decoded_until = (record | (size - 1)).saturating_add(1).min(range.end);
+                    arena.for_each_name_in_buf(record..decoded_until, &mut name, |idx, bytes| {
+                        let key = rank::relevance_key(0, bytes.len() as u32, idx);
+                        if key < bound
+                            && !delta.tombstones.get(idx)
+                            && ascii::contains_ci(bytes, term)
+                        {
+                            rank::retain_hit(&mut winners, key, limit);
+                        }
+                        std::ops::ControlFlow::Continue(())
+                    });
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+        };
+        // The prefix range has already been ranked. Clip it out before
+        // decoding, including when it splits a trigram block or bucket.
+        let mut outside_prefix = |lo: u32, hi: u32| {
+            if lo < hi.min(prefix.start) {
+                scan_range(lo..hi.min(prefix.start));
+            }
+            if lo.max(prefix.end) < hi && !cancel.is_some_and(|c| c.is_cancelled()) {
+                scan_range(lo.max(prefix.end)..hi);
+            }
+        };
+        if filtered {
+            let size = crate::trigram::TRIGRAM_BLOCK as u32;
+            for &block in blocks.iter() {
+                let lo = block * size;
+                outside_prefix(lo.max(start), lo.saturating_add(size).min(end));
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    break;
+                }
+            }
+        } else {
+            outside_prefix(start, end);
+        }
+        winners
+    };
+    let mut merge = |winners: BinaryHeap<u64>| {
+        for key in winners {
+            rank::retain_hit(heap, key, limit);
+        }
+    };
+    if threads <= 1 || filtered || arena.len() < 32_768 {
+        merge(scan(0, arena.len() as u32));
+    } else {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = crate::query::bucket_shards(arena.len(), threads)
+                .map(|(start, end)| scope.spawn(move || scan(start, end)))
+                .collect();
+            for worker in workers {
+                merge(worker.join().unwrap());
+            }
+        });
+    }
+    !cancel.is_some_and(|c| c.is_cancelled())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_path_terms_with_scratch(
     arena: &crate::ArchivedArena,
@@ -779,14 +881,60 @@ pub(super) fn search_path_terms_with_scratch(
         own_matches,
         fold_a,
         name,
+        heap,
         ..
     } = &mut *scratch;
+    // For one relevance term every own-name hit outranks every inherited
+    // hit. Keep building the fallback intervals until the page is full.
+    let rank_direct = terms.len() == 1
+        && terms_lower[0].len() >= 3
+        && order == Order::Relevance
+        && filter.is_empty();
     let mut checked: u32 = 0;
     let mut verified_seed = false;
+    let single = terms.len() == 1 && order == Order::Relevance && filter.is_empty();
+    if single && use_filter && limit <= 256 {
+        let prefix = arena.prefix_range(&terms[0]);
+        if prefix.len() >= limit {
+            arena.for_each_name_len_in(prefix.clone(), |record, len| {
+                if is_cancelled_periodically(cancel, &mut checked) {
+                    return std::ops::ControlFlow::Break(());
+                }
+                if !delta.tombstones.get(record) {
+                    rank::retain_hit(heap, rank::relevance_key(0, len as u32, record), limit);
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Vec::new();
+            }
+            if heap.len() == limit {
+                if !retain_competing_names(
+                    arena,
+                    delta,
+                    &terms_lower[0],
+                    prefix,
+                    heap,
+                    limit,
+                    cancel,
+                    threads,
+                    candidate_blocks,
+                    candidate_bitmap,
+                    trigram_hashes,
+                ) {
+                    return Vec::new();
+                }
+            } else {
+                heap.clear();
+            }
+        }
+    }
     for (build_index, &term_index) in build_order[..terms.len()].iter().enumerate() {
         let term_lower = &terms_lower[term_index];
         let term_set = &mut term_sets[term_index];
-        let completed = if terms.len() == 1 && term_lower.len() < 3 {
+        let completed = if heap.len() == limit {
+            true
+        } else if terms.len() == 1 && term_lower.len() < 3 {
             build_short_single_term_set(
                 arena,
                 delta,
@@ -797,9 +945,9 @@ pub(super) fn search_path_terms_with_scratch(
                 threads,
             )
         } else {
+            let mut matched = false;
             build_term_interval_set(
                 arena,
-                delta,
                 term_lower,
                 use_filter,
                 term_set,
@@ -808,11 +956,50 @@ pub(super) fn search_path_terms_with_scratch(
                 trigram_hashes,
                 cancel,
                 &mut checked,
+                |record, name, repeated| {
+                    let key = rank::relevance_key(0, name.len() as u32, record);
+                    // Identical successors have larger record IDs, so a skipped
+                    // run cannot become competitive as the heap tightens.
+                    if rank_direct && heap.len() == limit && key >= *heap.peek().unwrap() {
+                        return false;
+                    }
+                    if !repeated {
+                        matched = ascii::contains_ci(name, term_lower);
+                    }
+                    if !matched || delta.tombstones.get(record) {
+                        return false;
+                    }
+                    if !rank_direct {
+                        return true;
+                    }
+                    rank::retain_hit(heap, key, limit);
+                    heap.len() < limit
+                },
             )
         };
         if !completed {
             return Vec::new();
         }
+        if single && heap.len() == limit {
+            // Delta entries can still displace base winners by name length.
+            // Their ancestors can only produce lower-quality matches.
+            for (index, record) in delta.added.iter().enumerate() {
+                if is_cancelled_periodically(cancel, &mut checked) {
+                    return Vec::new();
+                }
+                if record.live && ascii::contains_ci(record.name.as_bytes(), term_lower) {
+                    let combined = arena.len() as u32 + index as u32;
+                    rank::retain_hit(
+                        heap,
+                        rank::relevance_key(0, record.name.len() as u32, combined),
+                        limit,
+                    );
+                }
+            }
+            return drain_heap(arena, delta, heap);
+        }
+        // The complete interval pass below will rank these records again.
+        heap.clear();
         if term_set.is_empty()
             && !delta.added.iter().any(|record| {
                 record.live && crate::ascii::contains_ci(record.name.as_bytes(), term_lower)
