@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.2 - 2026-12-14
+
+- Speed up prefix searches and reuse matching results as you type a path.
+- Release temporary indexing buffers before the daemon starts serving searches.
+  In a synthetic test with 990,001 entries, median private memory fell from
+  137.46 to 9.26 MiB before the first search and from 21.25 to 12.31 MiB
+  after repeated searches. See the README for the test setup.
+
+IPC remains at version 1 and the index format remains at v10.
+
 ## 0.1.1 - 2026-10-22
 
 - Reconcile daemon pipe ownership when a process exits or is replaced during an update.

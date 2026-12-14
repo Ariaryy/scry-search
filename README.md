@@ -106,6 +106,25 @@ the [CLI reference](docs/users/cli.md) for command options, and the
 
 ## Performance
 
+### Startup memory in 0.1.2
+
+Scry now releases temporary indexing buffers before it starts serving searches.
+In a release build with 990,001 synthetic entries, the one-time cleanup took
+17 ms at the median. Each column shows the median of five fresh processes.
+
+| Private memory | Cleanup disabled | Cleanup enabled |
+|---|---:|---:|
+| Two seconds after indexing, before searching | 137.46 MiB | 9.26 MiB |
+| After repeated searches | 21.25 MiB | 12.31 MiB |
+
+The benchmark typed `photo`, `budget` and `report` one letter at a time, requesting
+12 path results per keystroke. For `report`, the full sequence took 8.93 ms with
+cleanup disabled and 8.53 ms with it enabled (median of five process medians,
+20 timed sequences per word after two warmups). This test isolates the index
+builder and search worker. A running daemon also tracks filesystem changes.
+
+### Earlier search and daemon measurements
+
 Tests on a Windows PC with an Intel Core i5-13500HX and 16 GiB RAM
 produced these results. Query timings use a synthetic 440,001-record index;
 indexing, update and idle measurements use about 930,000 files and folders:
